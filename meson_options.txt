@@ -1,4 +1,11 @@
 option(
+  'sirius',
+  type: 'boolean',
+  value: false,
+  description: 'Enable HEVC decoding and direct DMA-BUF capture on the Mi 8 SE',
+)
+
+option(
   'probe_limit',
   type: 'integer',
   min: 1,

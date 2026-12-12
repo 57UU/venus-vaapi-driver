@@ -10,6 +10,14 @@
 
 struct venus_v4l2_decoder;
 
+/* Borrowed from a VA surface until the matching CAPTURE dequeue. */
+struct venus_v4l2_target {
+    int fd;
+    size_t capacity;
+    uint32_t stride;
+    uint32_t scanlines;
+};
+
 /* Stateful decode uses coded OUTPUT and linear YUV CAPTURE buffers. */
 struct venus_v4l2_decoder_config {
     const char *device;
@@ -24,6 +32,7 @@ struct venus_v4l2_decoder_config {
 
 struct venus_v4l2_frame {
     const uint8_t *data;
+    int dma_fd;
     size_t size;
     /* The VA surface ID is carried through the V4L2 timestamp/tag field. */
     uint64_t tag;
@@ -44,8 +53,10 @@ int venus_v4l2_decoder_open(
 int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
                               const uint8_t *data, size_t size,
                               uint64_t tag,
+                              const struct venus_v4l2_target *target,
                               venus_v4l2_frame_callback callback,
                               void *opaque);
+bool venus_v4l2_decoder_direct(const struct venus_v4l2_decoder *decoder);
 /* Pump DQBUF until a frame, EOS, or the caller's timeout is reached. */
 int venus_v4l2_decoder_pump(struct venus_v4l2_decoder *decoder,
                             int timeout_ms,

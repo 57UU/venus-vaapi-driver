@@ -23,8 +23,7 @@ _Static_assert(VENUS_MAX_SURFACES <= 255u,
 /*
  * VA decode collects picture and slice buffers during Begin/Render/EndPicture.
  * The H.264 adapter turns that batch into one Annex-B access unit, submits it
- * to stateful V4L2, and copies the returned NV12 frame into the requested VA
- * surface. The copy keeps surface ownership independent from the MMAP queue.
+ * to stateful V4L2, and associates the dequeued frame with its VA surface.
  */
 static int64_t monotonic_milliseconds(void)
 {
@@ -71,7 +70,7 @@ int venus_decode_store_frame_locked(
     surface_id = VENUS_SURFACE_BASE | (VASurfaceID)(frame->tag & 0xffu);
     surface = venus_backend_find_surface(backend, surface_id);
     if (!surface || surface->decode_tag != frame->tag)
-        return 0;
+        return frame->dma_fd >= 0 ? -EIO : 0;
 
     if (frame->flags & V4L2_BUF_FLAG_ERROR) {
         surface->ready = true;
@@ -94,6 +93,19 @@ int venus_decode_store_frame_locked(
         stride > SIZE_MAX / frame->height)
         return -EINVAL;
     source_uv_offset = (size_t)stride * frame->height;
+
+    if (frame->dma_fd >= 0) {
+        if (frame->dma_fd != surface->dma_fd ||
+            surface->stride != stride ||
+            surface->uv_offset != source_uv_offset ||
+            source_uv_offset > frame->size ||
+            (size_t)stride * (surface->height / 2u) >
+                frame->size - source_uv_offset)
+            return -EINVAL;
+        surface->data_size = frame->size;
+        surface->ready = true;
+        return 0;
+    }
 
     status = venus_surface_copy_from_yuv420(
         surface, frame->data, frame->size, stride,
@@ -294,6 +306,10 @@ static VAStatus backend_begin_picture(VADriverContextP driver_context,
     if (!config) {
         pthread_mutex_unlock(&backend->mutex);
         return VA_STATUS_ERROR_INVALID_CONFIG;
+    }
+    if (config->entrypoint == VAEntrypointVLD && !context->decoder) {
+        pthread_mutex_unlock(&backend->mutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
     if (!surface ||
         surface->fourcc !=
@@ -695,6 +711,8 @@ static VAStatus backend_end_picture(VADriverContextP driver_context,
     struct venus_context *context;
     struct venus_config *config;
     struct venus_surface *target_surface = NULL;
+    struct venus_v4l2_target target;
+    const uint8_t *data;
     uint8_t *access_unit = NULL;
     size_t access_unit_capacity;
     size_t access_unit_size = 0;
@@ -743,20 +761,21 @@ static VAStatus backend_end_picture(VADriverContextP driver_context,
     decode_tag = (context->decode_sequence++ << 8) |
                  (uint64_t)(context->target & 0xffu);
     target_surface->decode_tag = decode_tag;
+    target = (struct venus_v4l2_target) {
+        .fd = target_surface->dma_fd,
+        .capacity = target_surface->capacity,
+        .stride = target_surface->stride,
+        .scanlines = target_surface->scanlines,
+    };
 
     if (config->profile == VAProfileVP8Version0_3 ||
         config->profile == VAProfileVP9Profile0) {
-        const uint8_t *frame;
-
         status = collect_vpx_frame(backend, context,
-                                   config->profile, &frame,
+                                   config->profile, &data,
                                    &access_unit_size,
                                    &access_unit, &wait_for_frame);
         if (status < 0)
             goto finish;
-        status = venus_v4l2_decoder_submit(
-            context->decoder, frame, access_unit_size,
-            decode_tag, venus_decode_store_frame_locked, backend);
     } else if (config->profile == VAProfileHEVCMain ||
                config->profile == VAProfileHEVCMain10) {
         status = collect_hevc_buffers(
@@ -770,14 +789,7 @@ static VAStatus backend_end_picture(VADriverContextP driver_context,
             &next_hevc_state, &access_unit, &access_unit_size);
         if (status < 0)
             goto finish;
-        status = venus_v4l2_decoder_submit(
-            context->decoder, access_unit, access_unit_size,
-            decode_tag, venus_decode_store_frame_locked, backend);
-        if (status == 0) {
-            venus_hevc_state_free(context->hevc_state);
-            context->hevc_state = next_hevc_state;
-            next_hevc_state = NULL;
-        }
+        data = access_unit;
     } else {
         status = collect_h264_buffers(
             backend, context, &picture, batches, &num_batches,
@@ -797,21 +809,40 @@ static VAStatus backend_end_picture(VADriverContextP driver_context,
         if (status < 0)
             goto finish;
 
-        status = venus_v4l2_decoder_submit(
-            context->decoder, access_unit, access_unit_size,
-            decode_tag, venus_decode_store_frame_locked, backend);
+        data = access_unit;
     }
 
-    /*
-     * Complete the decoded CPU->DMABUF copy before vaEndPicture returns.
-     * Chromium's VaapiVideoDecoder reuses already-exported DMA-BUF surfaces
-     * and hands them directly to Viz GL after vaEndPicture without calling
-     * vaSyncSurface (expecting a kernel GPU fence). With DISPLAY_DELAY=0,
-     * Venus emits the decoded frame in ~1-3ms.
-     */
+    if (venus_v4l2_decoder_direct(context->decoder)) {
+        status = venus_surface_wait_for_device_write(target_surface);
+        if (status < 0)
+            goto finish;
+    }
+    status = venus_v4l2_decoder_submit(
+        context->decoder, data, access_unit_size,
+        decode_tag, &target, venus_decode_store_frame_locked, backend);
+    if (status == 0 && next_hevc_state) {
+        venus_hevc_state_free(context->hevc_state);
+        context->hevc_state = next_hevc_state;
+        next_hevc_state = NULL;
+    }
+
+    /* Exported surfaces may be displayed as soon as vaEndPicture returns.
+     * The direct queue has exactly one destination in flight. */
     if (status == 0 && !target_surface->ready) {
-        (void)venus_decode_sync_surface_locked(
-            backend, target_surface, wait_for_frame ? 250 : 15);
+        bool direct = venus_v4l2_decoder_direct(context->decoder);
+        int timeout_ms = direct ? 1500 : (wait_for_frame ? 250 : 15);
+        VAStatus sync = venus_decode_sync_surface_locked(
+            backend, target_surface, timeout_ms);
+        if (sync != VA_STATUS_SUCCESS &&
+            (direct || sync != VA_STATUS_ERROR_HW_BUSY))
+            status = sync == VA_STATUS_ERROR_HW_BUSY ? -ETIMEDOUT : -EIO;
+    }
+
+    /* An OUTPUT failure or a timeout may leave the application's DMA-BUF
+     * queued for writing. Stop DMA before giving control back to the client. */
+    if (status < 0 && venus_v4l2_decoder_direct(context->decoder)) {
+        venus_v4l2_decoder_close(context->decoder);
+        context->decoder = NULL;
     }
 
 finish:

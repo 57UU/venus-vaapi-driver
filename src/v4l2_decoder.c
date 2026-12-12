@@ -31,6 +31,9 @@ struct venus_v4l2_decoder {
     struct v4l2_pix_format_mplane capture_format;
     bool output_streaming;
     bool capture_streaming;
+    bool direct;
+    struct venus_v4l2_target target;
+    uint64_t target_tag;
     bool stop_sent;
     unsigned int source_changes;
     uint32_t requested_width;
@@ -219,6 +222,8 @@ static void release_buffers(struct venus_v4l2_decoder *decoder,
     };
     unsigned int index;
 
+    if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && decoder->direct)
+        request.memory = V4L2_MEMORY_DMABUF;
     if (*mapped) {
         for (index = 0; index < *mapped_count; index++) {
             if ((*mapped)[index].data)
@@ -227,11 +232,47 @@ static void release_buffers(struct venus_v4l2_decoder *decoder,
         }
         free(*mapped);
         *mapped = NULL;
-        *mapped_count = 0;
     }
+    *mapped_count = 0;
 
     if (decoder->fd >= 0)
         xioctl(decoder->fd, VIDIOC_REQBUFS, &request);
+}
+
+/* Queue only the surface requested by the current VA picture. Sirius keeps
+ * its reference frames in a separate internal UBWC pool. With decode-order
+ * output there is no need to predict which of several queued buffers wins. */
+static int queue_target(struct venus_v4l2_decoder *decoder)
+{
+    const struct venus_v4l2_target *target = &decoder->target;
+    const struct v4l2_pix_format_mplane *fmt = &decoder->capture_format;
+    struct v4l2_plane plane = {
+        .m.fd = target->fd,
+        .length = (uint32_t)target->capacity,
+    };
+    struct v4l2_buffer buffer = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        .memory = V4L2_MEMORY_DMABUF,
+        /* Reuse the same import slot for a given VA surface when possible. */
+        .index = (decoder->target_tag & 0xffu) % decoder->capture_count,
+        .length = 1,
+        .m.planes = &plane,
+    };
+
+    if (target->fd < 0 || !decoder->target_tag ||
+        target->stride != fmt->plane_fmt[0].bytesperline ||
+        target->scanlines != fmt->height ||
+        target->capacity < fmt->plane_fmt[0].sizeimage ||
+        target->capacity > UINT32_MAX)
+        return -EINVAL;
+    if (xioctl(decoder->fd, VIDIOC_QBUF, &buffer) < 0)
+        return decoder_error(decoder, "VIDIOC_QBUF(CAPTURE DMABUF)");
+    return 0;
+}
+
+bool venus_v4l2_decoder_direct(const struct venus_v4l2_decoder *decoder)
+{
+    return decoder && decoder->direct;
 }
 
 static int queue_capture(struct venus_v4l2_decoder *decoder,
@@ -307,6 +348,25 @@ static int setup_capture(struct venus_v4l2_decoder *decoder)
     if (desired_buffers > 32u)
         desired_buffers = 32u;
 
+    if (decoder->direct && decoder->target.fd >= 0) {
+        struct v4l2_requestbuffers request = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            .memory = V4L2_MEMORY_DMABUF,
+            .count = desired_buffers,
+        };
+
+        if (xioctl(decoder->fd, VIDIOC_REQBUFS, &request) == 0 &&
+            request.count) {
+            decoder->capture_count = request.count;
+            if (queue_target(decoder) == 0 &&
+                stream_on(decoder, request.type) == 0)
+                return 0;
+            release_buffers(decoder, request.type, &decoder->capture,
+                            &decoder->capture_count);
+        }
+    }
+    decoder->direct = false;
+    decoder->target_tag = 0;
     status = request_and_map(
         decoder, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
         desired_buffers, &decoder->capture,
@@ -426,8 +486,16 @@ int venus_v4l2_decoder_open(
         } else {
             delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
             delay.value = 1;
-            if (xioctl(decoder->fd, VIDIOC_S_CTRL, &delay) < 0 &&
-                required) {
+            if (xioctl(decoder->fd, VIDIOC_S_CTRL, &delay) == 0) {
+                const char *copy = getenv("VENUS_VAAPI_FORCE_COPY");
+
+                /* VPx can submit hidden frames without a corresponding
+                 * CAPTURE completion. Keep its timestamp-based MMAP pool. */
+                decoder->direct = VENUS_VAAPI_SIRIUS &&
+                    (!copy || strcmp(copy, "1") != 0) &&
+                    (config->coded_format == V4L2_PIX_FMT_H264 ||
+                     config->coded_format == V4L2_PIX_FMT_HEVC);
+            } else if (required) {
                 status = decoder_error(
                     decoder, "S_CTRL(DISPLAY_DELAY_ENABLE)");
                 goto fail;
@@ -498,7 +566,8 @@ static int dequeue_capture(struct venus_v4l2_decoder *decoder,
         struct v4l2_plane planes[VIDEO_MAX_PLANES] = { 0 };
         struct v4l2_buffer buffer = {
             .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-            .memory = V4L2_MEMORY_MMAP,
+            .memory = decoder->direct ? V4L2_MEMORY_DMABUF
+                                      : V4L2_MEMORY_MMAP,
             .length = 1,
             .m.planes = planes,
         };
@@ -512,16 +581,13 @@ static int dequeue_capture(struct venus_v4l2_decoder *decoder,
         }
 
         if (buffer.index >= decoder->capture_count ||
-            planes[0].bytesused > decoder->capture[buffer.index].length ||
             planes[0].data_offset > planes[0].bytesused)
             return -EIO;
 
-        decoder->capture[buffer.index].queued = false;
         *made_progress = true;
 
         frame = (struct venus_v4l2_frame) {
-            .data = (const uint8_t *)decoder->capture[buffer.index].data +
-                    planes[0].data_offset,
+            .dma_fd = -1,
             .size = planes[0].bytesused - planes[0].data_offset,
             .tag = (uint64_t)buffer.timestamp.tv_sec * 1000000u +
                    (uint64_t)buffer.timestamp.tv_usec,
@@ -531,6 +597,24 @@ static int dequeue_capture(struct venus_v4l2_decoder *decoder,
             .bytes_per_line =
                 decoder->capture_format.plane_fmt[0].bytesperline,
         };
+
+        if (decoder->direct) {
+            if (!decoder->target_tag || frame.tag != decoder->target_tag ||
+                planes[0].m.fd != decoder->target.fd ||
+                planes[0].data_offset || !frame.size ||
+                frame.size > decoder->target.capacity ||
+                (frame.flags & V4L2_BUF_FLAG_ERROR))
+                return -EIO;
+            frame.dma_fd = decoder->target.fd;
+            decoder->target_tag = 0;
+            return callback ? callback(&frame, opaque) : 0;
+        }
+
+        if (planes[0].bytesused > decoder->capture[buffer.index].length)
+            return -EIO;
+        decoder->capture[buffer.index].queued = false;
+        frame.data = (const uint8_t *)decoder->capture[buffer.index].data +
+                     planes[0].data_offset;
 
         status = 0;
         if (frame.size > 0 && callback)
@@ -679,6 +763,7 @@ static int find_free_output(struct venus_v4l2_decoder *decoder,
 int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
                               const uint8_t *data, size_t size,
                               uint64_t tag,
+                              const struct venus_v4l2_target *target,
                               venus_v4l2_frame_callback callback,
                               void *opaque)
 {
@@ -691,7 +776,7 @@ int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
     };
     int index;
 
-    if (!decoder || !data || size == 0)
+    if (!decoder || !data || !size || !target || !tag)
         return -EINVAL;
 
     index = find_free_output(decoder, callback, opaque);
@@ -701,6 +786,21 @@ int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
     if (size > decoder->output[index].length)
         return -ENOSPC;
 
+    if (decoder->direct) {
+        if (decoder->target_tag)
+            return -EBUSY;
+        decoder->target = *target;
+        decoder->target_tag = tag;
+        if (decoder->capture_streaming) {
+            int status = queue_target(decoder);
+
+            if (status < 0) {
+                decoder->target_tag = 0;
+                return status;
+            }
+        }
+    }
+
     memcpy(decoder->output[index].data, data, size);
     buffer.index = (unsigned int)index;
     buffer.timestamp.tv_sec = (long)(tag / 1000000u);
@@ -708,8 +808,11 @@ int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
     planes[0].bytesused = (uint32_t)size;
     planes[0].length = (uint32_t)decoder->output[index].length;
 
-    if (xioctl(decoder->fd, VIDIOC_QBUF, &buffer) < 0)
+    if (xioctl(decoder->fd, VIDIOC_QBUF, &buffer) < 0) {
+        if (!decoder->capture_streaming)
+            decoder->target_tag = 0;
         return decoder_error(decoder, "VIDIOC_QBUF(OUTPUT)");
+    }
 
     decoder->output[index].queued = true;
     return 0;

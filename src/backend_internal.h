@@ -190,6 +190,8 @@ int venus_surface_begin_cpu_rw(struct venus_surface *surface);
 int venus_surface_end_cpu_rw(struct venus_surface *surface);
 int venus_surface_wait_for_device_read(
     const struct venus_surface *surface);
+int venus_surface_wait_for_device_write(
+    const struct venus_surface *surface);
 int venus_surface_copy_from_yuv420(
     struct venus_surface *surface, const uint8_t *source,
     size_t source_size, uint32_t source_stride,

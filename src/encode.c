@@ -1488,6 +1488,14 @@ VAStatus venus_encode_end_picture_locked(
     if (status < 0) {
         rollback_coded_buffer(context, coded->id);
         surface->encode_pending = false;
+        /* STREAMON can reject the first picture after QBUF imported the
+         * input surface. Drop that queue before the caller retries it. */
+        if (status == -EBUSY && context->encode_sequence == 1) {
+            venus_encode_close_context(context);
+            context->encode_sequence = 0;
+            surface->coded_buffer_id = VA_INVALID_ID;
+            coded->source_surface_id = VA_INVALID_ID;
+        }
         return venus_backend_encode_status_from_errno(status);
     }
 

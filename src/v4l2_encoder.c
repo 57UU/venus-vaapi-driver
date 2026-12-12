@@ -156,6 +156,33 @@ static int set_capture_format(
     return 0;
 }
 
+/* Venus aligns both queues to 128x32 on SDM710.  Each S_FMT resets the
+ * coded size, so set the visible rectangle after configuring both queues.
+ * The selection API uses VIDEO_OUTPUT even for multi-planar buffers. */
+static int set_visible_rect(struct venus_v4l2_encoder *encoder)
+{
+    struct v4l2_selection crop = {
+        .type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        .target = V4L2_SEL_TGT_CROP,
+        .r.width = encoder->visible_width,
+        .r.height = encoder->visible_height,
+    };
+
+    if (encoder->capture_format.width == crop.r.width &&
+        encoder->capture_format.height == crop.r.height)
+        return 0;
+
+    if (xioctl(encoder->fd, VIDIOC_S_SELECTION, &crop) < 0)
+        return encoder_error(encoder, "VIDIOC_S_SELECTION(CROP)");
+    if (crop.r.left || crop.r.top ||
+        crop.r.width != encoder->visible_width ||
+        crop.r.height != encoder->visible_height) {
+        errno = ERANGE;
+        return encoder_error(encoder, "encoder crop size");
+    }
+    return 0;
+}
+
 static int set_control(struct venus_v4l2_encoder *encoder,
                        uint32_t id, int32_t value,
                        const char *operation)
@@ -651,6 +678,9 @@ int venus_v4l2_encoder_open(
     if (status < 0)
         goto fail;
     status = set_capture_format(encoder, config);
+    if (status < 0)
+        goto fail;
+    status = set_visible_rect(encoder);
     if (status < 0)
         goto fail;
     status = request_and_map(

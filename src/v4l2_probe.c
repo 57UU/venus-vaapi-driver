@@ -17,7 +17,7 @@
 /*
  * Venus exposes separate stateful decoder and encoder video nodes.  We scan
  * the bounded /dev/video range and remember one node for each role, rather
- * than assuming a fixed node number on every Raphael boot.
+ * than assuming a fixed node number across boots.
  */
 static int xioctl(int fd, unsigned long request, void *argument)
 {
@@ -33,6 +33,27 @@ static int xioctl(int fd, unsigned long request, void *argument)
 static bool qcom_venus_device(const struct v4l2_capability *cap)
 {
     return strcmp((const char *)cap->driver, "qcom-venus") == 0;
+}
+
+/* Avoid opening the CAMSS camera nodes on Sirius.  Use the platform
+ * driver link to skip unrelated nodes before open().  In a sandbox
+ * without sysfs, keep the original VIDIOC_QUERYCAP probe. */
+static bool possible_venus_node(unsigned int index)
+{
+    char path[80];
+    char target[256];
+    const char *driver;
+    ssize_t length;
+
+    snprintf(path, sizeof(path),
+             "/sys/class/video4linux/video%u/device/driver", index);
+    length = readlink(path, target, sizeof(target));
+    if (length < 0 || (size_t)length == sizeof(target))
+        return true;
+
+    target[length] = '\0';
+    driver = strrchr(target, '/');
+    return strcmp(driver ? driver + 1 : target, "qcom-venus") == 0;
 }
 
 static bool device_role(const struct v4l2_capability *cap,
@@ -114,6 +135,10 @@ int venus_v4l2_probe_prefix(struct venus_capabilities *caps,
             (int)sizeof(path))
             return -ENAMETOOLONG;
 
+        if (strcmp(device_prefix, "/dev/video") == 0 &&
+            !possible_venus_node(index))
+            continue;
+
         fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0)
             continue;
@@ -127,6 +152,8 @@ int venus_v4l2_probe_prefix(struct venus_capabilities *caps,
         }
 
         close(fd);
+        if (caps->decoder_path[0] && caps->encoder_path[0])
+            break;
     }
 
     return found ? 0 : -ENODEV;

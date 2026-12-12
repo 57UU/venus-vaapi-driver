@@ -12,12 +12,13 @@ project(
   ],
 )
 
-libva_dep = dependency('libva', version: '>=1.20')
-libdrm_dep = dependency('libdrm')
+libva_dep = dependency('libva', version: '>=1.20', include_type: 'system')
+libdrm_dep = dependency('libdrm', include_type: 'system')
 threads_dep = dependency('threads')
 
 add_project_arguments(
   '-D_GNU_SOURCE',
+  '-DVENUS_VAAPI_SIRIUS=' + (get_option('sirius') ? '1' : '0'),
   '-DVENUS_VAAPI_PROBE_LIMIT=@0@'.format(get_option('probe_limit')),
   language: 'c',
 )

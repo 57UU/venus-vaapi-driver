@@ -1,9 +1,32 @@
 # venus-vaapi-driver
 
-VA-API hardware video driver for the Qualcomm Venus codec on the Xiaomi Redmi
-K20 Pro / Mi 9T Pro (Raphael, SM8150).
+This fork adapts the [Venus VA-API driver](https://github.com/snowf14k3/venus-vaapi-driver)
+to the Xiaomi Mi 8 SE (Sirius, SDM710).
 
-## Support
+## Sirius
+
+The sirius-distro target `./build.sh vaapi` sets the Meson option
+`-Dsirius=true`. It enables HEVC Main and Main10 decode by default and lets
+Venus write H.264 and HEVC frames directly into the application's VA surfaces.
+The device reports P010 only after the first Main10 access unit. If the
+initial DMA-BUF import or format negotiation cannot use the surface layout,
+the decoder uses the MMAP copy path. VP8 and VP9 retain the MMAP path for
+hidden frames. The probe skips CAMSS nodes when sysfs is available.
+
+Run `./scripts/test-vaapi.sh` in sirius-distro on the device to compare
+hardware and software decode and verify the encoder's visible crop. Set
+`VENUS_VAAPI_FORCE_COPY=1` to bypass direct capture, or
+`VENUS_VAAPI_EXPERIMENTAL_HEVC_DECODE=0` to disable HEVC decoding per process.
+
+On Debian 13 with kernel 7.3.8-sdm670+, FFmpeg 7.1.6 decoded H.264, HEVC Main
+and Main10, VP8 and VP9 Profile 0. Separate H.264, VP8 and HEVC Main encoding
+sessions worked. Concurrent hardware transcoding requires the Sirius kernel
+fix that schedules both sessions on Venus core 1. With that fix,
+`./scripts/test-vaapi.sh --concurrent` in sirius-distro tests all four
+H.264/HEVC Main combinations and checks that competing encoders receive
+`VA_STATUS_ERROR_HW_BUSY` when the clock budget is exhausted.
+
+## Upstream support on Redmi K20 Pro / Mi 9T Pro (Raphael, SM8150)
 
 | Codec | Decode | Encode |
 | --- | --- | --- |

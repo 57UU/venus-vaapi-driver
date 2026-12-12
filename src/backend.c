@@ -25,6 +25,7 @@ VAStatus venus_backend_status_from_errno(int status)
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     case ENOSPC:
         return VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
+    case EBUSY:
     case ETIMEDOUT:
         return VA_STATUS_ERROR_HW_BUSY;
     case ENOTSUP:
@@ -87,10 +88,11 @@ bool venus_backend_hevc_vld_supported(const struct venus_backend *backend,
     if (!backend || entrypoint != VAEntrypointVLD ||
         (profile != VAProfileHEVCMain &&
          profile != VAProfileHEVCMain10) ||
-        !enabled || strcmp(enabled, "1") != 0)
+        (enabled ? strcmp(enabled, "1") != 0 : !VENUS_VAAPI_SIRIUS))
         return false;
 
-    /* Main10 CAPTURE may become P010 only after the source-change event. */
+    /* P010 appears only after a Main10 source-change event on Sirius.
+     * set_capture_format checks the actual format at that point. */
     return venus_capabilities_has(&backend->capabilities,
                                   VENUS_ROLE_DECODER,
                                   VENUS_CODEC_HEVC) &&

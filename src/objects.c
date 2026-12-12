@@ -166,16 +166,19 @@ static int allocate_dma_surface(struct venus_surface *surface,
     size_t chroma_scanlines;
     size_t uv_offset;
     size_t allocation_size;
+    size_t sample_bytes = surface_bytes_per_sample(fourcc);
     int dma_fd = -1;
     int saved_errno;
     int status;
 
-    if (align_size(width, 128, &stride) < 0 ||
+    /* Sirius aligns the CAPTURE pitch in bytes. Keep the upstream
+     * 128-pixel alignment for devices with P010 encoding. */
+    if (!sample_bytes || width > SIZE_MAX / sample_bytes ||
+        align_size(width * sample_bytes,
+                   VENUS_VAAPI_SIRIUS ? 128 : 128 * sample_bytes, &stride) < 0 ||
         align_size(height, 32, &scanlines) < 0 ||
-        align_size(height / 2, 16, &chroma_scanlines) < 0 ||
-        stride > SIZE_MAX / surface_bytes_per_sample(fourcc))
+        align_size(height / 2, 16, &chroma_scanlines) < 0)
         return -EOVERFLOW;
-    stride *= surface_bytes_per_sample(fourcc);
     if (stride > SIZE_MAX / scanlines)
         return -EOVERFLOW;
 
@@ -280,6 +283,12 @@ int venus_surface_wait_for_device_read(
     return wait_surface_access(
         surface, surface && surface->gpu_native
                      ? POLLOUT : POLLIN);
+}
+
+int venus_surface_wait_for_device_write(
+    const struct venus_surface *surface)
+{
+    return wait_surface_access(surface, POLLOUT);
 }
 
 static int surface_cpu_sync(struct venus_surface *surface,
@@ -1458,6 +1467,10 @@ static VAStatus backend_export_surface_handle(
     if (!surface->ready && !surface->encode_pending &&
         surface->context_id != VA_INVALID_ID)
         (void)venus_decode_sync_surface_locked(backend, surface, 250);
+    if (!surface->ready) {
+        pthread_mutex_unlock(&backend->mutex);
+        return VA_STATUS_ERROR_SURFACE_BUSY;
+    }
 
     exported_fd =
         fcntl(surface->dma_fd, F_DUPFD_CLOEXEC, 0);
