@@ -57,6 +57,9 @@ int venus_v4l2_decoder_submit(struct venus_v4l2_decoder *decoder,
                               venus_v4l2_frame_callback callback,
                               void *opaque);
 bool venus_v4l2_decoder_direct(const struct venus_v4l2_decoder *decoder);
+bool venus_v4l2_decoder_async(const struct venus_v4l2_decoder *decoder);
+int venus_v4l2_decoder_finish(struct venus_v4l2_decoder *decoder,
+                              venus_v4l2_frame_callback callback, void *opaque);
 /* Pump DQBUF until a frame, EOS, or the caller's timeout is reached. */
 int venus_v4l2_decoder_pump(struct venus_v4l2_decoder *decoder,
                             int timeout_ms,

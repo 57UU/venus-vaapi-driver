@@ -103,6 +103,7 @@ int venus_decode_store_frame_locked(
                 frame->size - source_uv_offset)
             return -EINVAL;
         surface->data_size = frame->size;
+        surface->decode_pending = false;
         surface->ready = true;
         return 0;
     }
@@ -226,7 +227,8 @@ static VAStatus backend_create_context(
         struct venus_surface *surface =
             venus_backend_find_surface(backend, render_targets[index]);
 
-        surface->context_id = context->id;
+        if (!surface->decode_pending)
+            surface->context_id = context->id;
     }
 
     *result = context->id;
@@ -234,14 +236,19 @@ static VAStatus backend_create_context(
     return VA_STATUS_SUCCESS;
 }
 
-static void destroy_context_locked(struct venus_backend *backend,
-                                   struct venus_context *context)
+static int destroy_context_locked(struct venus_backend *backend,
+                                  struct venus_context *context)
 {
     unsigned int index;
+    int status = 0;
 
     if (!context || !context->used)
-        return;
+        return 0;
 
+    if (context->decoder)
+        status = venus_v4l2_decoder_finish(context->decoder,
+                                           venus_decode_store_frame_locked,
+                                           backend);
     venus_v4l2_decoder_close(context->decoder);
     venus_hevc_state_free(context->hevc_state);
     venus_encode_close_context(context);
@@ -252,12 +259,14 @@ static void destroy_context_locked(struct venus_backend *backend,
         if (backend->surfaces[index].used &&
             backend->surfaces[index].context_id == context->id) {
             backend->surfaces[index].context_id = VA_INVALID_ID;
+            backend->surfaces[index].decode_pending = false;
             backend->surfaces[index].encode_pending = false;
             backend->surfaces[index].coded_buffer_id = VA_INVALID_ID;
         }
     }
 
     memset(context, 0, sizeof(*context));
+    return status;
 }
 
 static VAStatus backend_destroy_context(VADriverContextP driver_context,
@@ -266,6 +275,7 @@ static VAStatus backend_destroy_context(VADriverContextP driver_context,
     struct venus_backend *backend =
         venus_backend_from_context(driver_context);
     struct venus_context *context;
+    int status;
 
     if (!backend)
         return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -277,9 +287,10 @@ static VAStatus backend_destroy_context(VADriverContextP driver_context,
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
 
-    destroy_context_locked(backend, context);
+    status = destroy_context_locked(backend, context);
     pthread_mutex_unlock(&backend->mutex);
-    return VA_STATUS_SUCCESS;
+    return status < 0 ? venus_backend_status_from_errno(status)
+                      : VA_STATUS_SUCCESS;
 }
 
 static VAStatus backend_begin_picture(VADriverContextP driver_context,
@@ -327,6 +338,17 @@ static VAStatus backend_begin_picture(VADriverContextP driver_context,
     if (context->in_picture) {
         pthread_mutex_unlock(&backend->mutex);
         return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    /* A recycled render target or encoder input may still be owned by
+     * a decoder. Wait before changing its owner or generation. */
+    if (surface->decode_pending) {
+        VAStatus sync_status = venus_decode_sync_surface_locked(
+            backend, surface, 1500);
+
+        if (sync_status != VA_STATUS_SUCCESS) {
+            pthread_mutex_unlock(&backend->mutex);
+            return sync_status;
+        }
     }
     if (surface->encode_pending) {
         VAStatus sync_status = venus_encode_sync_surface_locked(
@@ -826,9 +848,14 @@ static VAStatus backend_end_picture(VADriverContextP driver_context,
         next_hevc_state = NULL;
     }
 
-    /* Exported surfaces may be displayed as soon as vaEndPicture returns.
-     * The direct queue has exactly one destination in flight. */
+    /* A client can retain an exported fd and display it without a later
+     * vaSyncSurface. Keep that path synchronous until it has a GPU fence. */
     if (status == 0 && !target_surface->ready) {
+        if (venus_v4l2_decoder_async(context->decoder) &&
+            !target_surface->exported) {
+            target_surface->decode_pending = true;
+            goto finish;
+        }
         bool direct = venus_v4l2_decoder_direct(context->decoder);
         int timeout_ms = direct ? 1500 : (wait_for_frame ? 250 : 15);
         VAStatus sync = venus_decode_sync_surface_locked(
@@ -871,7 +898,7 @@ VAStatus venus_decode_sync_surface_locked(struct venus_backend *backend,
 
     context = venus_backend_find_context(
         backend, surface->context_id);
-    if (!context)
+    if (!context || !context->decoder)
         return VA_STATUS_ERROR_INVALID_CONTEXT;
 
     deadline = monotonic_milliseconds() + timeout_ms;
@@ -880,17 +907,19 @@ VAStatus venus_decode_sync_surface_locked(struct venus_backend *backend,
         int step_ms;
         int status;
 
-        if (remaining <= 0)
+        if (remaining <= 0 && timeout_ms)
             break;
+        if (!timeout_ms)
+            remaining = 0;
         step_ms = remaining > 50 ? 50 : (int)remaining;
         status = venus_v4l2_decoder_pump(
             context->decoder, step_ms,
             venus_decode_store_frame_locked, backend, NULL);
 
-        if (status == -ETIMEDOUT || status == -EAGAIN)
-            continue;
-        if (status < 0)
+        if (status < 0 && status != -ETIMEDOUT && status != -EAGAIN)
             return venus_backend_status_from_errno(status);
+        if (!timeout_ms)
+            break;
     }
 
     return surface->ready ? VA_STATUS_SUCCESS
@@ -1003,6 +1032,13 @@ static VAStatus backend_query_surface_status(
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
 
+    if (surface->decode_pending) {
+        VAStatus status = venus_decode_sync_surface_locked(backend, surface, 0);
+        if (status != VA_STATUS_SUCCESS && status != VA_STATUS_ERROR_HW_BUSY) {
+            pthread_mutex_unlock(&backend->mutex);
+            return status;
+        }
+    }
     *surface_status =
         surface->ready && !surface->encode_pending
             ? VASurfaceReady

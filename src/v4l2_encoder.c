@@ -18,6 +18,7 @@ struct mapped_buffer {
     void *data;
     size_t length;
     int dma_fd;
+    int last_source_fd;
     uint64_t tag;
     bool queued;
 };
@@ -438,8 +439,10 @@ static int request_and_map(struct venus_v4l2_encoder *encoder,
     if (!buffers)
         return -ENOMEM;
 
-    for (index = 0; index < request.count; index++)
+    for (index = 0; index < request.count; index++) {
         buffers[index].dma_fd = -1;
+        buffers[index].last_source_fd = -1;
+    }
 
     if (memory == V4L2_MEMORY_DMABUF) {
         size_t length =
@@ -685,7 +688,9 @@ int venus_v4l2_encoder_open(
         goto fail;
     status = request_and_map(
         encoder, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-        encoder->output_memory, config->output_buffers,
+        encoder->output_memory,
+        config->output_dmabuf && config->output_buffers < 8 ?
+            8 : config->output_buffers,
         &encoder->output,
         &encoder->output_count);
     if (status < 0)
@@ -869,16 +874,29 @@ int venus_v4l2_encoder_pump(struct venus_v4l2_encoder *encoder,
 }
 
 static int find_free_output(struct venus_v4l2_encoder *encoder,
+                            int source_fd,
                             venus_v4l2_packet_callback callback,
                             void *opaque)
 {
     unsigned int index;
 
     for (;;) {
+        int available = -1;
+
         for (index = 0; index < encoder->output_count; index++) {
-            if (!encoder->output[index].queued)
+            const struct mapped_buffer *slot = &encoder->output[index];
+
+            if (slot->queued)
+                continue;
+            /* Let vb2 retain the import for recurring VA surfaces. The fd
+             * is only a hint; QBUF still receives the actual DMA-BUF. */
+            if (slot->last_source_fd == source_fd)
                 return (int)index;
+            if (available < 0 || slot->last_source_fd < 0)
+                available = (int)index;
         }
+        if (available >= 0)
+            return available;
 
         {
             int status = venus_v4l2_encoder_pump(
@@ -1035,7 +1053,7 @@ int venus_v4l2_encoder_submit_strided(
     if (!output_size)
         return -EINVAL;
 
-    index = find_free_output(encoder, callback, opaque);
+    index = find_free_output(encoder, -1, callback, opaque);
     if (index < 0)
         return index;
     if (output_size > encoder->output[index].length)
@@ -1169,7 +1187,7 @@ int venus_v4l2_encoder_submit_dmabuf(
         dma_size < layout_size)
         return -EINVAL;
 
-    index = find_free_output(encoder, callback, opaque);
+    index = find_free_output(encoder, dma_fd, callback, opaque);
     if (index < 0)
         return index;
 
@@ -1197,6 +1215,7 @@ int venus_v4l2_encoder_submit_dmabuf(
     }
 
     encoder->output[index].dma_fd = imported_fd;
+    encoder->output[index].last_source_fd = dma_fd;
     encoder->output[index].tag = tag;
     encoder->output[index].queued = true;
 

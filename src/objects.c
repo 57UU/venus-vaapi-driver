@@ -992,6 +992,13 @@ static VAStatus backend_map_buffer(VADriverContextP context,
 
     surface = surface_for_image_buffer(backend, buffer_id);
     if (surface && buffer->map_count == 0) {
+        if (surface->decode_pending) {
+            VAStatus sync = venus_decode_sync_surface_locked(backend, surface, 1500);
+            if (sync != VA_STATUS_SUCCESS) {
+                pthread_mutex_unlock(&backend->mutex);
+                return sync;
+            }
+        }
         status = venus_surface_begin_cpu_rw(surface);
         if (status < 0) {
             pthread_mutex_unlock(&backend->mutex);
@@ -1404,7 +1411,7 @@ static VAStatus backend_put_image(
         return !surface ? VA_STATUS_ERROR_INVALID_SURFACE
                         : VA_STATUS_ERROR_INVALID_IMAGE;
     }
-    if (surface->encode_pending) {
+    if (surface->encode_pending || surface->decode_pending) {
         pthread_mutex_unlock(&backend->mutex);
         return VA_STATUS_ERROR_SURFACE_BUSY;
     }
@@ -1479,6 +1486,7 @@ static VAStatus backend_export_surface_handle(
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
+    surface->exported = true;
     memset(prime, 0, sizeof(*prime));
     prime->fourcc = surface->fourcc;
     prime->width = surface->width;

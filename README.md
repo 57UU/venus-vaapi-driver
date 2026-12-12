@@ -13,6 +13,13 @@ initial DMA-BUF import or format negotiation cannot use the surface layout,
 the decoder uses the MMAP copy path. VP8 and VP9 retain the MMAP path for
 hidden frames. The probe skips CAMSS nodes when sysfs is available.
 
+After format negotiation, the direct path queues up to four pictures. The
+driver checks the slot, timestamp and DMA-BUF on return, and waits before
+reading, reusing or exporting a pending picture. Once a client exports a
+surface, subsequent writes to that surface complete before vaEndPicture
+returns because the client may retain the fd. Set `VENUS_VAAPI_SYNC=1` to
+force a single picture in flight while keeping direct capture enabled.
+
 Run `./scripts/test-vaapi.sh` in sirius-distro on the device to compare
 hardware and software decode and verify the encoder's visible crop. Set
 `VENUS_VAAPI_FORCE_COPY=1` to bypass direct capture, or

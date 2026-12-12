@@ -67,7 +67,9 @@ struct venus_surface {
     int dma_fd;
     bool dma_backed;
     bool gpu_native;
+    bool exported;
     bool ready;
+    bool decode_pending;
     bool encode_pending;
     uint64_t decode_tag;
     VABufferID coded_buffer_id;
